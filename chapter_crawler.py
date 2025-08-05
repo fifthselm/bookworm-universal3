@@ -29,11 +29,120 @@ class ChapterCrawler:
         self.progress_callback = None
         self.error_callback = None
         
+        # 延迟导入网站偏好管理器，避免循环导入
+        self.preference_manager = None
+        self._init_preference_manager()
+        
+    def _init_preference_manager(self):
+        """延迟初始化偏好管理器"""
+        try:
+            from site_preference_manager import SitePreferenceManager
+            self.preference_manager = SitePreferenceManager()
+        except Exception:
+            self.preference_manager = None
+    
     def set_callbacks(self, progress_callback: Callable = None, error_callback: Callable = None):
         """设置回调函数"""
         self.progress_callback = progress_callback
         self.error_callback = error_callback
     
+    def download_from_smart_mode(self, url: str, output_dir: str = "novels") -> Dict:
+        """
+        智能模式下载 - 自动容错，智能尝试多种下载方式
+        
+        Args:
+            url: 小说页面URL
+            output_dir: 输出目录
+            
+        Returns:
+            下载结果信息
+        """
+        try:
+            if not self.preference_manager:
+                # 没有偏好管理器，使用自动识别
+                self._log_progress("🤖 智能模式：使用自动识别")
+                return self.download_from_url(url, output_dir)
+            
+            # 获取智能推荐
+            smart_mode = self.preference_manager.get_smart_mode(url)
+            recommendation = self.preference_manager.get_recommendation_text(url)
+            self._log_progress(f"🤖 智能推荐: {recommendation}")
+            
+            # 定义尝试顺序
+            if smart_mode == 'catalog':
+                attempt_order = ['catalog', 'chain']
+                mode_names = ['目录下载', '章节下载']
+            else:  # smart_mode == 'chain' 或其他
+                attempt_order = ['chain', 'catalog']
+                mode_names = ['章节下载', '目录下载']
+            
+            # 第一次尝试：推荐模式
+            first_mode = attempt_order[0]
+            first_name = mode_names[0]
+            self._log_progress(f"🚀 第一次尝试：{first_name}模式")
+            
+            first_result = self._try_download_mode(first_mode, url, output_dir)
+            
+            # 检查第一次尝试是否成功
+            if first_result['success'] and first_result.get('downloaded_chapters', 0) > 0:
+                self._log_progress(f"✅ {first_name}模式成功！")
+                # 记录成功
+                if self.preference_manager:
+                    self.preference_manager.record_download_result(
+                        url, first_mode, True, first_result.get('downloaded_chapters', 0)
+                    )
+                return first_result
+            
+            # 第一次尝试失败或章节数为0，尝试第二种模式
+            second_mode = attempt_order[1]
+            second_name = mode_names[1]
+            self._log_progress(f"⚠️ {first_name}模式效果不佳，自动切换到{second_name}模式")
+            
+            second_result = self._try_download_mode(second_mode, url, output_dir)
+            
+            # 比较两种模式的结果，选择更好的
+            if second_result['success'] and second_result.get('downloaded_chapters', 0) > 0:
+                # 如果第二种模式更成功
+                if (second_result.get('downloaded_chapters', 0) > 
+                    first_result.get('downloaded_chapters', 0)):
+                    self._log_progress(f"✅ {second_name}模式效果更好，采用此结果")
+                    # 记录成功
+                    if self.preference_manager:
+                        self.preference_manager.record_download_result(
+                            url, second_mode, True, second_result.get('downloaded_chapters', 0)
+                        )
+                    return second_result
+            
+            # 如果两种模式都不理想，返回效果更好的那个
+            if first_result.get('downloaded_chapters', 0) >= second_result.get('downloaded_chapters', 0):
+                self._log_progress(f"📊 两种模式都尝试完毕，{first_name}模式效果相对较好")
+                return first_result
+            else:
+                self._log_progress(f"📊 两种模式都尝试完毕，{second_name}模式效果相对较好")
+                return second_result
+                
+        except Exception as e:
+            error_msg = f"智能模式下载出错: {str(e)}"
+            self._log_error(error_msg)
+            return {'success': False, 'message': error_msg}
+    
+    def _try_download_mode(self, mode: str, url: str, output_dir: str) -> Dict:
+        """尝试指定的下载模式"""
+        try:
+            if mode == 'catalog':
+                return self.download_from_catalog_url(url, output_dir)
+            elif mode == 'chain':
+                return self.download_from_first_chapter_url(url, output_dir)
+            else:
+                return self.download_from_url(url, output_dir)
+        except Exception as e:
+            return {
+                'success': False,
+                'message': str(e),
+                'downloaded_chapters': 0,
+                'failed_chapters': 0
+            }
+
     def download_from_url(self, url: str, output_dir: str = "novels") -> Dict:
         """
         从URL开始下载，自动识别类型
@@ -48,7 +157,7 @@ class ChapterCrawler:
         try:
             self._log_progress("开始分析URL...")
             # 如果手动指定了规则，提前注入到分析器
-            if self.manual_rule:
+            if self.manual_rule and hasattr(self.analyzer, 'current_rule'):
                 self.analyzer.current_rule = self.manual_rule
             
             # 分析URL类型
@@ -74,6 +183,74 @@ class ChapterCrawler:
                 
         except Exception as e:
             error_msg = f"下载过程出错: {str(e)}"
+            self._log_error(error_msg)
+            return {'success': False, 'message': error_msg}
+    
+    def download_from_catalog_url(self, url: str, output_dir: str = "novels") -> Dict:
+        """
+        强制作为目录页面处理并下载
+        
+        Args:
+            url: 目录页面URL
+            output_dir: 输出目录
+            
+        Returns:
+            下载结果信息
+        """
+        try:
+            self._log_progress("强制使用目录页面模式...")
+            # 如果手动指定了规则，提前注入到分析器
+            if self.manual_rule and hasattr(self.analyzer, 'current_rule'):
+                self.analyzer.current_rule = self.manual_rule
+            
+            # 强制分析为目录页面
+            analysis_result = self.analyzer.analyze_url(url)
+            if analysis_result['type'] == 'error':
+                return {
+                    'success': False,
+                    'message': f"URL分析失败: {analysis_result['message']}"
+                }
+            
+            # 强制使用目录下载方式
+            analysis_result['type'] = 'catalog'
+            return self._download_from_catalog(analysis_result, output_dir)
+                
+        except Exception as e:
+            error_msg = f"目录页面下载出错: {str(e)}"
+            self._log_error(error_msg)
+            return {'success': False, 'message': error_msg}
+    
+    def download_from_first_chapter_url(self, url: str, output_dir: str = "novels") -> Dict:
+        """
+        强制作为首章页面处理并链式下载
+        
+        Args:
+            url: 第一章页面URL
+            output_dir: 输出目录
+            
+        Returns:
+            下载结果信息
+        """
+        try:
+            self._log_progress("强制使用首章链式模式...")
+            # 如果手动指定了规则，提前注入到分析器
+            if self.manual_rule and hasattr(self.analyzer, 'current_rule'):
+                self.analyzer.current_rule = self.manual_rule
+            
+            # 强制分析为章节页面
+            analysis_result = self.analyzer.analyze_url(url)
+            if analysis_result['type'] == 'error':
+                return {
+                    'success': False,
+                    'message': f"URL分析失败: {analysis_result['message']}"
+                }
+            
+            # 强制使用链式下载方式
+            analysis_result['type'] = 'chapter'
+            return self._download_from_first_chapter(analysis_result, output_dir)
+                
+        except Exception as e:
+            error_msg = f"首章链式下载出错: {str(e)}"
             self._log_error(error_msg)
             return {'success': False, 'message': error_msg}
     
@@ -135,7 +312,7 @@ class ChapterCrawler:
         # 生成完整版文件
         complete_file = self._generate_complete_file(downloaded_chapters, novel_dir, title)
         
-        return {
+        result = {
             'success': True,
             'title': title,
             'total_chapters': len(chapters),
@@ -144,8 +321,24 @@ class ChapterCrawler:
             'novel_dir': novel_dir,
             'complete_file': complete_file,
             'rule': analysis_result['rule'],
-            'failed_list': failed_chapters
+            'failed_list': failed_chapters,
+            'download_method': 'catalog'
         }
+        
+        # 记录下载结果到偏好管理器
+        if self.preference_manager:
+            try:
+                success = len(downloaded_chapters) > len(failed_chapters)  # 成功章节多于失败章节
+                self.preference_manager.record_download_result(
+                    analysis_result['url'], 
+                    'catalog', 
+                    success, 
+                    len(downloaded_chapters)
+                )
+            except Exception:
+                pass  # 偏好记录失败不影响主要功能
+        
+        return result
     
     def _download_from_first_chapter(self, analysis_result: Dict, output_dir: str) -> Dict:
         """从第一章开始链式下载"""
@@ -225,7 +418,7 @@ class ChapterCrawler:
         # 生成完整版文件
         complete_file = self._generate_complete_file(downloaded_chapters, novel_dir, title)
         
-        return {
+        result = {
             'success': True,
             'title': title,
             'total_chapters': len(downloaded_chapters),
@@ -236,6 +429,20 @@ class ChapterCrawler:
             'rule': analysis_result['rule'],
             'download_method': 'chain'
         }
+        
+        # 记录下载结果到偏好管理器
+        if self.preference_manager:
+            try:
+                self.preference_manager.record_download_result(
+                    analysis_result['url'], 
+                    'chain', 
+                    True, 
+                    len(downloaded_chapters)
+                )
+            except Exception:
+                pass  # 偏好记录失败不影响主要功能
+        
+        return result
     
     def _download_single_chapter(self, chapter: Dict, novel_dir: str) -> Dict:
         """下载单个章节"""

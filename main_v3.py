@@ -26,11 +26,12 @@ class DownloadWorker(QThread):
     progress_updated = pyqtSignal(str)
     download_finished = pyqtSignal(dict)
     
-    def __init__(self, url, output_dir, formats, rule=None, max_workers=8, delay=0.5):
+    def __init__(self, url, output_dir, formats, rule=None, max_workers=8, delay=0.5, download_mode="auto"):
         super().__init__()
         self.url = url
         self.output_dir = output_dir
         self.formats = formats  # ['txt', 'epub', 'pdf']
+        self.download_mode = download_mode  # "smart", "auto", "catalog", "chain"
         self.crawler = ChapterCrawler(max_workers=max_workers, delay=delay, rule=rule)
         self.stopped = False
     
@@ -43,9 +44,22 @@ class DownloadWorker(QThread):
             )
             
             self.emit_progress(f"开始处理URL: {self.url}")
+            self.emit_progress(f"下载模式: {self.download_mode}")
             
-            # 下载小说
-            result = self.crawler.download_from_url(self.url, self.output_dir)
+            # 根据下载模式选择不同的下载方法
+            if self.download_mode == "smart":
+                self.emit_progress("🚀 使用智能模式下载（基于历史记录推荐）...")
+                result = self.crawler.download_from_smart_mode(self.url, self.output_dir)
+            elif self.download_mode == "catalog":
+                self.emit_progress("📋 使用目录下载模式（多线程）...")
+                self.emit_progress("💡 提示：确保输入的是标准目录页面URL")
+                result = self.crawler.download_from_catalog_url(self.url, self.output_dir)
+            elif self.download_mode == "chain":
+                self.emit_progress("🔗 使用章节下载模式（兼容性最佳）...")
+                result = self.crawler.download_from_first_chapter_url(self.url, self.output_dir)
+            else:
+                self.emit_progress("🔄 自动识别页面类型...")
+                result = self.crawler.download_from_url(self.url, self.output_dir)
             
             if not result['success']:
                 self.download_finished.emit(result)
@@ -122,17 +136,62 @@ class DownloadWorker(QThread):
             if not part:
                 continue
             
-            # 跳过第一部分（通常是书名和分隔符）
-            if i == 0 and '=' in part:
-                continue
+            # 处理第一部分：可能包含书名和第一章
+            if i == 0:
+                # 如果第一部分包含书名分隔线，需要分离书名和第一章
+                if '=' * 10 in part:  # 检测书名分隔线
+                    # 找到最后一个=分隔线的位置
+                    lines = part.split('\n')
+                    title_end_idx = -1
+                    for idx, line in enumerate(lines):
+                        if '=' in line and len(line.strip()) > 10:
+                            title_end_idx = idx
+                    
+                    if title_end_idx >= 0 and title_end_idx < len(lines) - 1:
+                        # 提取第一章内容（分隔线之后的部分）
+                        chapter_lines = lines[title_end_idx + 1:]
+                        part = '\n'.join(chapter_lines).strip()
+                    
+                # 如果第一部分仍然为空或只包含书名，跳过
+                if not part or len(part.split('\n')) < 2:
+                    continue
             
             # 分离标题和内容
             lines = part.split('\n')
             if len(lines) < 2:
                 continue
             
-            title = lines[0].strip()
-            content_lines = [line.strip() for line in lines[1:] if line.strip()]
+            # 查找章节标题（第一个非空行）
+            title = None
+            content_start_idx = 0
+            for idx, line in enumerate(lines):
+                line = line.strip()
+                if line and not line.startswith('-'):  # 跳过分隔线
+                    title = line
+                    content_start_idx = idx + 1
+                    break
+            
+            if not title:
+                continue
+            
+            # 提取章节内容（跳过标题下的分隔线）
+            content_lines = []
+            skip_next_dash_line = True  # 标记是否需要跳过下一个分隔线
+            
+            for idx in range(content_start_idx, len(lines)):
+                line = lines[idx].strip()
+                if not line:  # 跳过空行
+                    continue
+                    
+                # 跳过标题下的第一个分隔线
+                if skip_next_dash_line and line.startswith('-') and len(line) > 5:
+                    skip_next_dash_line = False
+                    continue
+                
+                # 收集内容行
+                if line:
+                    content_lines.append(line)
+            
             chapter_content = '\n\n'.join(content_lines)
             
             if title and chapter_content:
@@ -187,15 +246,29 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.download_worker = None
         self.rule_test_worker = None
+        
+        # 初始化管理器
+        try:
+            from site_preference_manager import SitePreferenceManager
+            self.preference_manager = SitePreferenceManager()
+        except Exception:
+            self.preference_manager = None
+            
+        # 保持兼容性，但优先使用新的偏好管理器
+        from smart_rule_manager import SmartRuleManager
         self.rule_manager = SmartRuleManager()
+        
         self.init_ui()
     
     def init_ui(self):
         """初始化界面"""
-        self.setWindowTitle("万卷书虫 (BookWorm Universal) v3.0")
+        self.setWindowTitle("万卷书虫 (BookWorm Universal) v3.01")
         self.setWindowIcon(QIcon())
-        self.resize(1000, 750)
+        self.resize(1100, 800)
         self.center()
+        
+        # 设置全局统一样式
+        self.set_styles()
         
         # 创建中央部件
         central_widget = QWidget()
@@ -204,11 +277,11 @@ class MainWindow(QMainWindow):
         # 主布局
         main_layout = QVBoxLayout(central_widget)
         
-        # 标题区域
-        self.create_title_section(main_layout)
-        
         # 创建选项卡
         self.tab_widget = QTabWidget()
+        self.tab_widget.setTabsClosable(False)
+        self.tab_widget.setMovable(False)
+        self.tab_widget.setElideMode(Qt.ElideNone)  # 禁用省略号，确保完整显示
         main_layout.addWidget(self.tab_widget)
         
         # 创建各个选项卡
@@ -223,37 +296,7 @@ class MainWindow(QMainWindow):
         # 设置样式
         self.set_styles()
     
-    def create_title_section(self, layout):
-        """创建标题区域"""
-        title_widget = QWidget()
-        title_layout = QVBoxLayout(title_widget)
-        
-        # 主标题
-        title_label = QLabel("万卷书虫 3.0")
-        title_label.setAlignment(Qt.AlignCenter)
-        title_label.setStyleSheet("""
-            QLabel {
-                font-size: 28px;
-                font-weight: bold;
-                color: #2c3e50;
-                margin: 15px;
-            }
-        """)
-        title_layout.addWidget(title_label)
-        
-        # 副标题
-        subtitle_label = QLabel("智能小说下载器 - 一个URL，多种格式，简单高效")
-        subtitle_label.setAlignment(Qt.AlignCenter)
-        subtitle_label.setStyleSheet("""
-            QLabel {
-                font-size: 14px;
-                color: #7f8c8d;
-                margin-bottom: 10px;
-            }
-        """)
-        title_layout.addWidget(subtitle_label)
-        
-        layout.addWidget(title_widget)
+
     
     def create_download_tab(self):
         """创建下载选项卡"""
@@ -262,83 +305,153 @@ class MainWindow(QMainWindow):
         
         # 说明文字
         info_label = QLabel("""
-        <h3>📚 智能下载</h3>
-        <p><b>只需输入一个URL，万卷书虫会自动识别并下载整本小说！</b></p>
-        <p>• 支持目录页面URL（自动多线程下载所有章节）</p>
-        <p>• 支持第一章URL（自动链式下载到最后一章）</p>
-        <p>• 自动生成TXT、EPUB、PDF多种格式</p>
+        <div style='text-align: center;'>
+        <p style='font-size: 14px; color: #34495e; margin: 8px;'><b>📚 只需输入URL，一键下载整本小说！</b></p>
+        </div>
         """)
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("QLabel { padding: 15px; background: #f8f9fa; border-radius: 5px; }")
+        info_label.setStyleSheet("""
+            QLabel { 
+                padding: 12px; 
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f8f9fa, stop:1 #e9ecef); 
+                border-radius: 6px; 
+                border: 1px solid #dee2e6;
+            }
+        """)
         layout.addWidget(info_label)
         
-        # 输入区域
-        input_group = QGroupBox("📝 下载设置")
-        input_layout = QFormLayout(input_group)
+        # 主要设置区域
+        main_group = QGroupBox("🎯 基本设置")
+        main_layout = QVBoxLayout(main_group)
+        main_form = QFormLayout()
         
-        # 规则选择
-        self.rule_combo = QComboBox()
-        self.rule_combo.addItem("自动匹配")
-        self._populate_rule_combo()
-        input_layout.addRow("使用规则:", self.rule_combo)
+        # URL输入（放在最前面）
+        url_container = QWidget()
+        url_layout = QVBoxLayout(url_container)
+        url_layout.setContentsMargins(0, 0, 0, 0)
         
-        # URL输入
         self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("请输入小说目录页面或第一章页面的URL...")
-        self.url_input.setMinimumHeight(35)
-        input_layout.addRow("小说URL:", self.url_input)
+        self.url_input.setPlaceholderText("🔗 请输入小说网址（目录页或第一章页面）...")
+        self.url_input.setMinimumHeight(40)
+
+        url_layout.addWidget(self.url_input)
+        main_form.addRow("📝 小说网址:", url_container)
+        
+        # 下载模式选择（美化版）
+        mode_container = QWidget()
+        mode_layout = QVBoxLayout(mode_container)
+        mode_layout.setContentsMargins(0, 0, 0, 0)
+        
+        # 模式说明
+        mode_hint = QLabel("💡 <b>推荐使用智能模式</b>，系统会根据网站历史记录自动选择最佳下载方式")
+        mode_hint.setStyleSheet("color: #28a745; font-size: 12px; margin-bottom: 8px;")
+        mode_layout.addWidget(mode_hint)
+        
+        # 模式选择按钮
+        mode_buttons = QHBoxLayout()
+        self.mode_smart = QRadioButton("🚀 智能模式（推荐）")
+        self.mode_chain = QRadioButton("🔗 章节下载")
+        self.mode_catalog = QRadioButton("📋 目录下载")
+        self.mode_smart.setChecked(True)  # 默认选择智能模式
+        
+        # 添加详细提示
+        self.mode_smart.setToolTip("🤖 基于历史成功记录智能选择最佳下载方式\n✅ 新网站会根据URL特征推荐模式\n✅ 学习能力，越用越聪明")
+        self.mode_chain.setToolTip("🔗 从第一章开始，逐章下载到结尾\n✅ 兼容性最佳，成功率最高\n✅ 适用于任何章节页面URL")
+        self.mode_catalog.setToolTip("📋 多线程下载目录页面的所有章节\n🚀 速度快，效率高\n⚠️ 需要标准的目录页面URL")
+        
+        mode_buttons.addWidget(self.mode_smart)
+        mode_buttons.addWidget(self.mode_chain)
+        mode_buttons.addWidget(self.mode_catalog)
+        mode_buttons.addStretch()
+        
+        mode_layout.addLayout(mode_buttons)
+        main_form.addRow("🎮 下载模式:", mode_container)
+        
+        # 网站智能推荐显示
+        self.recommendation_label = QLabel("🔍 输入URL后显示智能推荐")
+        self.recommendation_label.setStyleSheet("color: #666; font-size: 12px; padding: 8px; background: #f8f9fa; border-radius: 4px;")
+        self.recommendation_label.setWordWrap(True)
+        main_form.addRow("🧠 智能推荐:", self.recommendation_label)
+        
+        # 当URL输入改变时更新推荐
+        self.url_input.textChanged.connect(self.update_recommendation)
+        
+        main_layout.addLayout(main_form)
+        layout.addWidget(main_group)
+        
+        # 高级设置区域
+        advanced_group = QGroupBox("⚙️ 高级设置")
+        advanced_layout = QFormLayout(advanced_group)
         
         # 输出目录
-        output_layout = QHBoxLayout()
+        output_container = QWidget()
+        output_layout = QHBoxLayout(output_container)
+        output_layout.setContentsMargins(0, 0, 0, 0)
+        
         self.output_dir_input = QLineEdit()
         self.output_dir_input.setText("novels")
-        self.output_dir_input.setPlaceholderText("下载保存目录")
+        self.output_dir_input.setPlaceholderText("📁 下载保存目录")
+        self.output_dir_input.setMinimumHeight(35)
+
         
-        browse_btn = QPushButton("浏览")
+        browse_btn = QPushButton("📂 浏览")
         browse_btn.clicked.connect(self.browse_output_dir)
+        browse_btn.setMinimumHeight(35)
+
         
-        output_layout.addWidget(self.output_dir_input)
-        output_layout.addWidget(browse_btn)
-        input_layout.addRow("保存目录:", output_layout)
+        output_layout.addWidget(self.output_dir_input, 3)
+        output_layout.addWidget(browse_btn, 1)
+        advanced_layout.addRow("📁 保存目录:", output_container)
         
         # 格式选择
-        format_layout = QHBoxLayout()
-        self.txt_checkbox = QCheckBox("TXT格式")
+        format_container = QWidget()
+        format_layout = QHBoxLayout(format_container)
+        format_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.txt_checkbox = QCheckBox("📄 TXT格式")
         self.txt_checkbox.setChecked(True)
         self.txt_checkbox.setEnabled(False)  # TXT格式必选
         
-        self.epub_checkbox = QCheckBox("EPUB格式")
+        self.epub_checkbox = QCheckBox("📚 EPUB格式")
         self.epub_checkbox.setChecked(True)
         
-        self.pdf_checkbox = QCheckBox("PDF格式")
+        self.pdf_checkbox = QCheckBox("📑 PDF格式")
         self.pdf_checkbox.setChecked(False)
+        
+
         
         format_layout.addWidget(self.txt_checkbox)
         format_layout.addWidget(self.epub_checkbox)
         format_layout.addWidget(self.pdf_checkbox)
         format_layout.addStretch()
         
-        input_layout.addRow("输出格式:", format_layout)
-        
-        layout.addWidget(input_group)
+        advanced_layout.addRow("📦 输出格式:", format_container)
+        layout.addWidget(advanced_group)
         
         # 按钮区域
-        button_layout = QHBoxLayout()
+        button_container = QWidget()
+        button_layout = QHBoxLayout(button_container)
+        button_layout.setContentsMargins(0, 20, 0, 0)
         
         self.download_btn = QPushButton("🚀 开始下载")
-        self.download_btn.setMinimumHeight(40)
         self.download_btn.clicked.connect(self.start_download)
+        self.download_btn.setMinimumHeight(45)
+        self.download_btn.setMinimumWidth(120)
+
         
-        self.stop_btn = QPushButton("⏹ 停止下载")
-        self.stop_btn.setMinimumHeight(40)
-        self.stop_btn.setEnabled(False)
+        self.stop_btn = QPushButton("⏹️ 停止下载")
         self.stop_btn.clicked.connect(self.stop_download)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setMinimumHeight(45)
+        self.stop_btn.setMinimumWidth(120)
+
         
+        button_layout.addStretch()
         button_layout.addWidget(self.download_btn)
         button_layout.addWidget(self.stop_btn)
         button_layout.addStretch()
         
-        layout.addLayout(button_layout)
+        layout.addWidget(button_container)
         
         # 进度显示
         progress_group = QGroupBox("📊 下载进度")
@@ -351,101 +464,83 @@ class MainWindow(QMainWindow):
         
         layout.addWidget(progress_group)
         
-        self.tab_widget.addTab(download_widget, "📚 智能下载")
+        self.tab_widget.addTab(download_widget, "📚 下载")
     
     def create_rule_management_tab(self):
-        """创建规则管理选项卡"""
+        """创建网站偏好管理选项卡"""
         rule_widget = QWidget()
         layout = QVBoxLayout(rule_widget)
         
         # 说明文字
         info_label = QLabel("""
-        <h3>🧠 智能规则管理</h3>
-        <p>万卷书虫3.0会自动为每个网站生成专用的解析规则，无需手动配置！</p>
-        <p>• 输入任意小说页面URL，自动分析网站结构</p>
-        <p>• 智能测试规则有效性，确保下载成功</p>
-        <p>• 支持规则重命名、删除和导入导出</p>
+        <h3>📊 网站偏好管理</h3>
+        <p>万卷书虫3.01会自动学习每个网站的最佳下载方式，提供智能推荐！</p>
+        <p>• 记录每个网站的下载成功率和偏好模式</p>
+        <p>• 智能推荐最适合的下载方式</p>
+        <p>• 支持查看历史记录和清理数据</p>
         """)
         info_label.setWordWrap(True)
         info_label.setStyleSheet("QLabel { padding: 15px; background: #f8f9fa; border-radius: 5px; }")
         layout.addWidget(info_label)
         
-        # 规则测试区域
-        test_group = QGroupBox("🔬 测试新网站")
-        test_layout = QVBoxLayout(test_group)
+        # 网站偏好统计区域
+        stats_group = QGroupBox("📈 使用统计")
+        stats_layout = QVBoxLayout(stats_group)
         
-        # URL输入
-        url_layout = QHBoxLayout()
-        url_layout.addWidget(QLabel("测试URL:"))
+        # 统计信息显示
+        self.stats_label = QLabel("加载统计信息中...")
+        self.stats_label.setStyleSheet("padding: 10px; background: #f8f9fa; border-radius: 4px;")
+        stats_layout.addWidget(self.stats_label)
         
-        self.test_url_input = QLineEdit()
-        self.test_url_input.setPlaceholderText("请输入要测试的小说页面URL...")
-        url_layout.addWidget(self.test_url_input)
+        # 刷新按钮
+        refresh_layout = QHBoxLayout()
+        self.refresh_stats_btn = QPushButton("🔄 刷新统计")
+        self.refresh_stats_btn.clicked.connect(self.refresh_site_stats)
+        refresh_layout.addWidget(self.refresh_stats_btn)
+        refresh_layout.addStretch()
+        stats_layout.addLayout(refresh_layout)
         
-        self.test_btn = QPushButton("🧪 测试规则")
-        self.test_btn.clicked.connect(self.test_rule)
-        url_layout.addWidget(self.test_btn)
+        layout.addWidget(stats_group)
         
-        test_layout.addLayout(url_layout)
-        
-        # 自定义名称
-        name_layout = QHBoxLayout()
-        name_layout.addWidget(QLabel("规则名称:"))
-        
-        self.rule_name_input = QLineEdit()
-        self.rule_name_input.setPlaceholderText("可选：自定义规则名称")
-        name_layout.addWidget(self.rule_name_input)
-        
-        name_layout.addStretch()
-        test_layout.addLayout(name_layout)
-        
-        # 测试结果
-        self.test_result_text = QTextEdit()
-        self.test_result_text.setMaximumHeight(150)
-        self.test_result_text.setReadOnly(True)
-        test_layout.addWidget(QLabel("测试结果:"))
-        test_layout.addWidget(self.test_result_text)
-        
-        layout.addWidget(test_group)
-        
-        # 规则列表区域
-        list_group = QGroupBox("📋 已保存的规则")
+        # 网站偏好列表区域
+        list_group = QGroupBox("🌐 网站偏好记录")
         list_layout = QVBoxLayout(list_group)
         
-        # 规则列表
-        self.rule_list = QTableWidget()
-        self.rule_list.setColumnCount(6)
-        self.rule_list.setHorizontalHeaderLabels([
-            "规则名称", "网站", "类型", "成功率", "最后使用", "操作"
+        # 网站偏好列表
+        self.site_list = QTableWidget()
+        self.site_list.setColumnCount(6)
+        self.site_list.setHorizontalHeaderLabels([
+            "网站域名", "推荐模式", "成功率", "总尝试", "总章节", "操作"
         ])
-        self.rule_list.horizontalHeader().setStretchLastSection(True)
-        self.rule_list.setSelectionBehavior(QAbstractItemView.SelectRows)
-        list_layout.addWidget(self.rule_list)
+        self.site_list.horizontalHeader().setStretchLastSection(True)
+        self.site_list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        list_layout.addWidget(self.site_list)
         
         # 按钮区域
         list_button_layout = QHBoxLayout()
         
         refresh_btn = QPushButton("🔄 刷新列表")
-        refresh_btn.clicked.connect(self.refresh_rule_list)
+        refresh_btn.clicked.connect(self.refresh_site_list)
         list_button_layout.addWidget(refresh_btn)
         
-        export_btn = QPushButton("📤 导出规则")
-        export_btn.clicked.connect(self.export_rules)
-        list_button_layout.addWidget(export_btn)
+        delete_btn = QPushButton("🗑️ 删除选中")
+        delete_btn.clicked.connect(self.delete_site_preference)
+        list_button_layout.addWidget(delete_btn)
         
-        import_btn = QPushButton("📥 导入规则")
-        import_btn.clicked.connect(self.import_rules)
-        list_button_layout.addWidget(import_btn)
+        clear_btn = QPushButton("🧹 清空全部")
+        clear_btn.clicked.connect(self.clear_all_preferences)
+        list_button_layout.addWidget(clear_btn)
         
         list_button_layout.addStretch()
         list_layout.addLayout(list_button_layout)
         
         layout.addWidget(list_group)
         
-        self.tab_widget.addTab(rule_widget, "🧠 规则管理")
+        self.tab_widget.addTab(rule_widget, "📊 偏好")
         
-        # 初始化规则列表
-        self.refresh_rule_list()
+        # 初始化数据
+        self.refresh_site_stats()
+        self.refresh_site_list()
     
     def create_settings_tab(self):
         """创建设置选项卡"""
@@ -506,65 +601,166 @@ class MainWindow(QMainWindow):
         self.move(qr.topLeft())
     
     def set_styles(self):
-        """设置样式"""
-        self.setStyleSheet("""
-            QMainWindow {
+        """设置全局统一样式"""
+        # 使用简化的系统字体获取方式
+        try:
+            from PyQt5.QtGui import QFont
+            system_font = QFont()  # 获取系统默认字体
+            base_font_size = system_font.pointSize()
+            font_family = system_font.family()
+            
+            # 如果系统字体大小无效，使用默认值
+            if base_font_size <= 0:
+                base_font_size = 9  # Windows标准9pt
+            
+            # 处理空字体名称
+            if not font_family:
+                font_family = "Microsoft YaHei"
+            
+            # 清理字体名称中的特殊字符
+            font_family = font_family.replace('"', '').replace("'", "").strip()
+            
+        except Exception as e:
+            print(f"获取系统字体失败，使用默认设置: {e}")
+            base_font_size = 9
+            font_family = "Microsoft YaHei"
+        
+        title_font_size = base_font_size + 1
+        small_font_size = max(base_font_size - 1, 8)
+        
+        self.setStyleSheet(f"""
+            /* 全局字体设置 - 使用系统默认 */
+            * {{
+                font-family: "{font_family}", "Microsoft YaHei", "Segoe UI", Arial, sans-serif;
+                font-size: {base_font_size}pt;
+            }}
+            
+            QMainWindow {{
                 background-color: #f5f5f5;
-            }
-            QTabWidget::pane {
+                font-size: {base_font_size}pt;
+            }}
+            
+            /* 选项卡样式 */
+            QTabWidget::pane {{
                 border: 1px solid #c0c0c0;
                 background-color: white;
                 border-radius: 5px;
-            }
-            QTabBar::tab {
+            }}
+            QTabBar::tab {{
                 background-color: #e9ecef;
-                padding: 10px 20px;
+                padding: 8px 16px;
                 margin-right: 2px;
                 border-top-left-radius: 5px;
                 border-top-right-radius: 5px;
-            }
-            QTabBar::tab:selected {
+                font-size: {base_font_size}pt;
+                font-weight: 500;
+                min-width: 80px;
+            }}
+            QTabBar::tab:selected {{
                 background-color: white;
                 border-bottom: 2px solid #007bff;
-            }
-            QGroupBox {
+                color: #007bff;
+            }}
+            QTabBar::tab:hover {{
+                background-color: #e9ecef;
+            }}
+            
+            /* 分组框样式 */
+            QGroupBox {{
                 font-weight: bold;
+                font-size: {title_font_size}pt;
                 border: 2px solid #cccccc;
                 border-radius: 8px;
                 margin-top: 1ex;
                 padding-top: 15px;
-            }
-            QGroupBox::title {
+                color: #34495e;
+            }}
+            QGroupBox::title {{
                 subcontrol-origin: margin;
                 left: 10px;
                 padding: 0 8px 0 8px;
                 background-color: white;
-            }
-            QPushButton {
+                font-size: {title_font_size}pt;
+            }}
+            
+            /* 标签样式 */
+            QLabel {{
+                font-size: {base_font_size}pt;
+                color: #2c3e50;
+            }}
+            
+            /* 按钮样式 */
+            QPushButton {{
                 background-color: #007bff;
                 color: white;
                 border: none;
                 padding: 8px 16px;
                 border-radius: 4px;
                 font-weight: bold;
-            }
-            QPushButton:hover {
+                font-size: {base_font_size}pt;
+                min-height: 20px;
+            }}
+            QPushButton:hover {{
                 background-color: #0056b3;
-            }
-            QPushButton:pressed {
+            }}
+            QPushButton:pressed {{
                 background-color: #004085;
-            }
-            QPushButton:disabled {
+            }}
+            QPushButton:disabled {{
                 background-color: #6c757d;
-            }
-            QLineEdit {
-                padding: 8px;
+            }}
+            
+            /* 输入框样式 */
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+                padding: 8px 12px;
                 border: 2px solid #ced4da;
                 border-radius: 4px;
-            }
-            QLineEdit:focus {
+                font-size: {base_font_size}pt;
+                background: white;
+                min-height: 20px;
+            }}
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
                 border-color: #007bff;
-            }
+                outline: none;
+            }}
+            
+            /* 单选按钮和复选框 */
+            QRadioButton, QCheckBox {{
+                font-size: {base_font_size}pt;
+                font-weight: 500;
+                padding: 5px;
+            }}
+            QRadioButton::indicator, QCheckBox::indicator {{
+                width: 16px;
+                height: 16px;
+            }}
+            
+            /* 文本框 */
+            QTextEdit, QPlainTextEdit {{
+                font-size: {small_font_size}pt;
+                font-family: "Consolas", "Microsoft YaHei", monospace;
+                border: 2px solid #ced4da;
+                border-radius: 4px;
+                background: white;
+                padding: 8px;
+            }}
+            
+            /* 状态栏 */
+            QStatusBar {{
+                font-size: {small_font_size}pt;
+                color: #6c757d;
+                border-top: 1px solid #dee2e6;
+            }}
+            
+            /* 工具提示 */
+            QToolTip {{
+                font-size: {small_font_size}pt;
+                padding: 8px;
+                border: 1px solid #dee2e6;
+                border-radius: 4px;
+                background: #f8f9fa;
+                color: #495057;
+            }}
         """)
     
     def browse_output_dir(self):
@@ -596,18 +792,24 @@ class MainWindow(QMainWindow):
         # 清空进度显示
         self.progress_text.clear()
         
-        # 根据下拉框选择的规则
-        selected_rule_name = self.rule_combo.currentText()
+        # 3.01版本：不再使用手动规则选择，改为智能偏好管理
         rule_for_download = None
-        if selected_rule_name and selected_rule_name != "自动匹配":
-            rule_for_download = self.rule_manager.get_rule(selected_rule_name)
         
         # 获取用户设置的线程数和延迟
         max_workers = self.thread_spin.value()
         delay = self.delay_spin.value()
         
+        # 获取用户选择的下载模式
+        download_mode = "smart"  # 默认使用智能模式
+        if self.mode_smart.isChecked():
+            download_mode = "smart"
+        elif self.mode_chain.isChecked():
+            download_mode = "chain"
+        elif self.mode_catalog.isChecked():
+            download_mode = "catalog"
+        
         # 创建下载线程
-        self.download_worker = DownloadWorker(url, output_dir, formats, rule_for_download, max_workers, delay)
+        self.download_worker = DownloadWorker(url, output_dir, formats, rule_for_download, max_workers, delay, download_mode)
         self.download_worker.progress_updated.connect(self.update_progress)
         self.download_worker.download_finished.connect(self.download_completed)
         
@@ -637,21 +839,26 @@ class MainWindow(QMainWindow):
         scrollbar = self.progress_text.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
     
-    def _populate_rule_combo(self):
-        """填充规则下拉框"""
-        if not hasattr(self, 'rule_combo'):
+    def update_recommendation(self):
+        """更新智能推荐"""
+        url = self.url_input.text().strip()
+        if not url or not url.startswith(('http://', 'https://')):
+            self.recommendation_label.setText("🔍 输入URL后显示智能推荐")
             return
-        current = self.rule_combo.currentText() if self.rule_combo.count() > 0 else "自动匹配"
-        self.rule_combo.blockSignals(True)
-        self.rule_combo.clear()
-        self.rule_combo.addItem("自动匹配")
-        for rule_name in sorted(self.rule_manager.rules.keys()):
-            self.rule_combo.addItem(rule_name)
-        # 恢复之前选项
-        index = self.rule_combo.findText(current)
-        if index != -1:
-            self.rule_combo.setCurrentIndex(index)
-        self.rule_combo.blockSignals(False)
+        
+        if self.preference_manager:
+            try:
+                recommendation = self.preference_manager.get_recommendation_text(url)
+                self.recommendation_label.setText(recommendation)
+            except Exception:
+                self.recommendation_label.setText("🔍 分析URL中...")
+        else:
+            self.recommendation_label.setText("🔍 智能推荐功能暂不可用")
+    
+    def _populate_rule_combo(self):
+        """填充规则下拉框（保持兼容性）"""
+        # 这个方法保留是为了兼容性，但不再使用
+        pass
     
     def download_completed(self, result):
         """下载完成"""
@@ -812,8 +1019,6 @@ class MainWindow(QMainWindow):
         
         # 更新统计信息
         self.update_statistics()
-        # 同步规则下拉框
-        self._populate_rule_combo()
     
     def test_existing_rule(self, rule_name):
         """测试现有规则"""
@@ -938,11 +1143,158 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+    def refresh_site_stats(self):
+        """刷新网站统计信息"""
+        if not self.preference_manager:
+            self.stats_label.setText("❌ 网站偏好管理器不可用")
+            return
+        
+        try:
+            sites = self.preference_manager.get_all_sites()
+            total_sites = len(sites)
+            total_attempts = sum(site.get('total_attempts', 0) for site in sites.values())
+            total_chapters = sum(site.get('total_chapters', 0) for site in sites.values())
+            
+            # 计算平均成功率
+            if total_sites > 0:
+                avg_success_rate = sum(site.get('success_rate', 0) for site in sites.values()) / total_sites
+            else:
+                avg_success_rate = 0
+            
+            stats_text = f"""
+📊 <b>网站偏好统计</b><br>
+• 记录网站数: {total_sites} 个<br>
+• 总下载尝试: {total_attempts} 次<br>
+• 总下载章节: {total_chapters} 章<br>
+• 平均成功率: {avg_success_rate:.1%}
+"""
+            self.stats_label.setText(stats_text)
+        except Exception as e:
+            self.stats_label.setText(f"❌ 加载统计信息失败: {str(e)}")
+    
+    def refresh_site_list(self):
+        """刷新网站偏好列表"""
+        if not self.preference_manager:
+            return
+        
+        try:
+            sites = self.preference_manager.get_all_sites()
+            self.site_list.setRowCount(len(sites))
+            
+            for i, (domain, site_data) in enumerate(sites.items()):
+                # 域名
+                self.site_list.setItem(i, 0, QTableWidgetItem(domain))
+                
+                # 推荐模式
+                preferred_mode = site_data.get('preferred_mode', 'unknown')
+                mode_text = self.preference_manager._mode_name(preferred_mode)
+                self.site_list.setItem(i, 1, QTableWidgetItem(mode_text))
+                
+                # 成功率
+                success_rate = site_data.get('success_rate', 0)
+                rate_item = QTableWidgetItem(f"{success_rate:.1%}")
+                if success_rate > 0.8:
+                    rate_item.setBackground(QColor(200, 255, 200))  # 绿色
+                elif success_rate > 0.5:
+                    rate_item.setBackground(QColor(255, 255, 200))  # 黄色
+                else:
+                    rate_item.setBackground(QColor(255, 200, 200))  # 红色
+                self.site_list.setItem(i, 2, rate_item)
+                
+                # 总尝试
+                total_attempts = site_data.get('total_attempts', 0)
+                self.site_list.setItem(i, 3, QTableWidgetItem(str(total_attempts)))
+                
+                # 总章节
+                total_chapters = site_data.get('total_chapters', 0)
+                self.site_list.setItem(i, 4, QTableWidgetItem(str(total_chapters)))
+                
+                # 操作按钮
+                button_widget = QWidget()
+                button_layout = QHBoxLayout(button_widget)
+                button_layout.setContentsMargins(5, 2, 5, 2)
+                
+                delete_btn = QPushButton("删除")
+                delete_btn.setMaximumHeight(25)
+                delete_btn.clicked.connect(lambda checked, d=domain: self.delete_single_site(d))
+                button_layout.addWidget(delete_btn)
+                
+                self.site_list.setCellWidget(i, 5, button_widget)
+            
+            # 调整列宽
+            self.site_list.resizeColumnsToContents()
+            
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"刷新网站列表失败: {str(e)}")
+    
+    def delete_site_preference(self):
+        """删除选中的网站偏好"""
+        selected_rows = set()
+        for item in self.site_list.selectedItems():
+            selected_rows.add(item.row())
+        
+        if not selected_rows:
+            QMessageBox.warning(self, "警告", "请先选择要删除的网站")
+            return
+        
+        reply = QMessageBox.question(
+            self, "确认删除", 
+            f"确定要删除选中的 {len(selected_rows)} 个网站偏好记录吗？",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            domains_to_delete = []
+            for row in selected_rows:
+                domain_item = self.site_list.item(row, 0)
+                if domain_item:
+                    domains_to_delete.append(domain_item.text())
+            
+            for domain in domains_to_delete:
+                self.preference_manager.remove_site(domain)
+            
+            self.refresh_site_list()
+            self.refresh_site_stats()
+            QMessageBox.information(self, "成功", f"已删除 {len(domains_to_delete)} 个网站偏好记录")
+    
+    def delete_single_site(self, domain):
+        """删除单个网站偏好"""
+        reply = QMessageBox.question(
+            self, "确认删除", 
+            f"确定要删除网站 '{domain}' 的偏好记录吗？",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            if self.preference_manager.remove_site(domain):
+                self.refresh_site_list()
+                self.refresh_site_stats()
+                QMessageBox.information(self, "成功", f"已删除网站 '{domain}' 的偏好记录")
+            else:
+                QMessageBox.warning(self, "失败", f"删除网站 '{domain}' 的偏好记录失败")
+    
+    def clear_all_preferences(self):
+        """清空所有偏好记录"""
+        reply = QMessageBox.question(
+            self, "确认清空", 
+            "确定要清空所有网站偏好记录吗？\n此操作不可恢复！",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            if self.preference_manager.clear_all():
+                self.refresh_site_list()
+                self.refresh_site_stats()
+                QMessageBox.information(self, "成功", "已清空所有网站偏好记录")
+            else:
+                QMessageBox.warning(self, "失败", "清空偏好记录失败")
+
+
 def main():
     """主函数"""
     app = QApplication(sys.argv)
     app.setApplicationName("万卷书虫 (BookWorm Universal)")
-    app.setApplicationVersion("3.0")
+    app.setApplicationVersion("3.01")
     
     # 设置应用图标
     app.setWindowIcon(QIcon())

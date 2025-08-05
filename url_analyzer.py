@@ -24,13 +24,9 @@ class URLAnalyzer:
     
     def __init__(self):
         self.session = requests.Session()
-        # 引入智能规则管理器
-        try:
-            from smart_rule_manager import SmartRuleManager
-            self.rule_manager = SmartRuleManager()
-        except Exception:
-            self.rule_manager = None
-        self.current_rule = None
+        # 延迟导入网站偏好管理器，避免循环导入
+        self.preference_manager = None
+        self.current_rule = None  # 兼容性：保留规则属性
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -58,22 +54,12 @@ class URLAnalyzer:
         print(f"正在分析URL: {url}")
         
         try:
-            # 在分析之前，尝试匹配已保存规则
-            matching_rule = None
-            if self.rule_manager:
-                try:
-                    matching_rule = self.rule_manager.get_rule_by_url(url)
-                except Exception:
-                    matching_rule = None
-            
             # 获取页面内容
             content = self._get_page_content(url)
             if not content:
                 return {'type': 'error', 'message': '无法获取页面内容'}
             
             soup = BeautifulSoup(content, 'html.parser')
-            # 保存当前匹配的规则
-            self.current_rule = matching_rule
             
             # 分析页面类型
             page_type = self._detect_page_type(soup, url)
@@ -86,8 +72,11 @@ class URLAnalyzer:
                 return {'type': 'unknown', 'message': '无法识别页面类型'}
         
         except Exception as e:
-            print(f"分析URL失败: {e}")
-            return {'type': 'error', 'message': str(e)}
+            import traceback
+            error_msg = f"分析URL失败: {str(e)}"
+            print(error_msg)
+            print(f"详细错误: {traceback.format_exc()}")
+            return {'type': 'error', 'message': error_msg}
     
     def _get_page_content(self, url: str) -> Optional[str]:
         """获取页面内容，支持requests和selenium"""
@@ -317,7 +306,7 @@ class URLAnalyzer:
         chapters = []
         
         # 如果有匹配的规则且包含chapter_selectors，则优先使用
-        if self.current_rule and self.current_rule.get('chapter_selectors'):
+        if hasattr(self, 'current_rule') and self.current_rule and self.current_rule.get('chapter_selectors'):
             selectors = self.current_rule['chapter_selectors']
             for selector in selectors:
                 for link in soup.select(selector):
@@ -365,7 +354,15 @@ class URLAnalyzer:
             
             if href and text and len(text) < 100:
                 # 过滤导航链接
-                if any(skip in text for skip in ['上一章', '下一章', '返回', '目录', '首页']):
+                if any(skip in text for skip in ['上一章', '下一章', '返回', '目录', '首页', '点此报错', '加入书签', '推荐票']):
+                    continue
+                
+                # 过滤无效的href
+                if href.startswith('#') or href.startswith('javascript:') or href == '/':
+                    continue
+                
+                # 验证URL是否像章节链接
+                if not self._is_valid_chapter_url(href, text):
                     continue
                 
                 chapter_url = urljoin(base_url, href)
@@ -376,6 +373,36 @@ class URLAnalyzer:
                 })
         
         return chapters
+    
+    def _is_valid_chapter_url(self, href: str, text: str) -> bool:
+        """验证URL是否像有效的章节链接"""
+        # URL模式验证
+        valid_url_patterns = [
+            r'/\d+\.html?$',           # /123.html
+            r'/\d+/$',                 # /123/
+            r'chapter[_-]?\d+',        # chapter123, chapter_123
+            r'read[_-]?\d+',           # read123
+            r'/\d+/\d+\.html',         # /book/123/456.html
+            r'_\d+\.html',             # book_123.html
+        ]
+        
+        # 文本模式验证
+        valid_text_patterns = [
+            r'第.{1,10}章',
+            r'第\d+话',
+            r'第\d+节',
+            r'第\d+回',
+            r'chapter\s*\d+',
+            r'第\d+卷'
+        ]
+        
+        # 检查URL模式
+        url_valid = any(re.search(pattern, href, re.IGNORECASE) for pattern in valid_url_patterns)
+        # 检查文本模式
+        text_valid = any(re.search(pattern, text, re.IGNORECASE) for pattern in valid_text_patterns)
+        
+        # 只要URL或文本其中一个匹配就认为有效
+        return url_valid or text_valid
     
     def _find_chapter_links_globally(self, soup: BeautifulSoup) -> List:
         """全局搜索章节链接"""
@@ -411,9 +438,11 @@ class URLAnalyzer:
             text_match = any(re.search(pattern, text, re.IGNORECASE) for pattern in text_patterns)
             
             if (url_match or text_match) and text and len(text) < 100:
-                # 排除导航链接
-                if not any(skip in text for skip in ['上一章', '下一章', '返回', '目录', '首页']):
-                    chapter_links.append(link)
+                # 排除导航链接和无效链接
+                if not any(skip in text for skip in ['上一章', '下一章', '返回', '目录', '首页', '点此报错', '加入书签', '推荐票']):
+                    # 排除无效的href
+                    if not (href.startswith('#') or href.startswith('javascript:') or href == '/'):
+                        chapter_links.append(link)
         
         print(f"全局搜索找到 {len(chapter_links)} 个章节链接")
         return chapter_links

@@ -1,0 +1,77 @@
+{
+  "37dda36.cfd": {
+    "domain": "37dda36.cfd",
+    "preferred_mode": "chain",
+    "success_count": 9,
+    "fail_count": 0,
+    "total_attempts": 9,
+    "success_rate": 1.0,
+    "last_success_time": 1754318049.4740748,
+    "last_attempt_time": 1754318049.4740748,
+    "total_chapters": 1527,
+    "mode_stats": {
+      "chain": {
+        "success": 4,
+        "total": 4
+      },
+      "catalog": {
+        "success": 5,
+        "total": 5
+      },
+      "auto": {
+        "success": 0,
+        "total": 0
+      }
+    }
+  },
+  "w2.heiyan.com": {
+    "domain": "w2.heiyan.com",
+    "preferred_mode": "chain",
+    "success_count": 1,
+    "fail_count": 0,
+    "total_attempts": 1,
+    "success_rate": 1.0,
+    "last_success_time": 1754318199.7000484,
+    "last_attempt_time": 1754318199.7000484,
+    "total_chapters": 132,
+    "mode_stats": {
+      "chain": {
+        "success": 1,
+        "total": 1
+      },
+      "catalog": {
+        "success": 0,
+        "total": 0
+      },
+      "auto": {
+        "success": 0,
+        "total": 0
+      }
+    }
+  },
+  "s.tzkczc.com": {
+    "domain": "s.tzkczc.com",
+    "preferred_mode": "chain",
+    "success_count": 1,
+    "fail_count": 0,
+    "total_attempts": 1,
+    "success_rate": 1.0,
+    "last_success_time": 1754318386.2630212,
+    "last_attempt_time": 1754318386.2630212,
+    "total_chapters": 24,
+    "mode_stats": {
+      "chain": {
+        "success": 1,
+        "total": 1
+      },
+      "catalog": {
+        "success": 0,
+        "total": 0
+      },
+      "auto": {
+        "success": 0,
+        "total": 0
+      }
+    }
+  }
+}
